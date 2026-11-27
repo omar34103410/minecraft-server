@@ -1,0 +1,117 @@
+# ===================================================================
+#  Minecraft server on a SELF-HOSTED runner
+#
+#  A self-hosted runner is a machine YOU control (a cheap VPS is enough)
+#  that is registered to your repository and stays online.
+#  Benefits over GitHub-hosted runners:
+#    - No 6-hour limit (self-hosted jobs may run up to 5 days)
+#    - The world data lives on that machine permanently (no cache needed)
+#    - You can forward port 25565 directly, so no tunnel is required
+#
+#  Setup instructions: دليل-التشغيل.md, part (ب).
+#  The runner must have the labels: self-hosted, linux, mc
+# ===================================================================
+name: Minecraft Server (Self-Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mc_version:
+        description: "Minecraft version (LATEST, 26.3, 1.21.11 ...)"
+        required: false
+        default: "LATEST"
+      memory:
+        description: "RAM for the server (e.g. 4G)"
+        required: false
+        default: "4G"
+  schedule:
+    # Restart every night so a crashed server comes back
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  minecraft:
+    name: Run Paper server 24/7
+    runs-on: [self-hosted, linux, mc]
+    # Self-hosted jobs may run up to 5 days
+    timeout-minutes: 4320
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: mc
+          # Do NOT clean untracked files - the world data must survive.
+          clean: false
+
+      - name: Prepare environment
+        working-directory: mc
+        env:
+          MC_VERSION: ${{ inputs.mc_version || 'LATEST' }}
+          MC_MEMORY: ${{ inputs.memory || '4G' }}
+          MC_RCON_PASSWORD: ${{ secrets.MC_RCON_PASSWORD || 'change-me-please' }}
+        run: |
+          set -euo pipefail
+          # Keep the world OUTSIDE the checkout folder, otherwise
+          # actions/checkout would wipe it on every run.
+          export MC_DATA_DIR="/opt/minecraft-data"
+          mkdir -p "${MC_DATA_DIR}"
+          {
+            echo "MC_VERSION=${MC_VERSION}"
+            echo "MC_MEMORY=${MC_MEMORY}"
+            echo "MC_RUN_HOURS=100"
+            echo "MC_RCON_PASSWORD=${MC_RCON_PASSWORD}"
+            echo "MC_DATA_DIR=${MC_DATA_DIR}"
+          } > .env
+          echo "Environment prepared: $PWD/.env"
+          echo "World directory:  ${MC_DATA_DIR}"
+
+      - name: Apply server.properties (only on a fresh world)
+        working-directory: mc
+        run: |
+          set -euo pipefail
+          MC_DATA_DIR="/opt/minecraft-data"
+          if [ ! -f "${MC_DATA_DIR}/server.properties" ]; then
+            cp server.properties "${MC_DATA_DIR}/server.properties"
+            echo "server.properties applied (first run)."
+          else
+            echo "server.properties already exists - keeping your in-game changes."
+          fi
+
+      - name: Start Minecraft server
+        working-directory: mc
+        run: |
+          set -euo pipefail
+          docker compose up -d
+          docker compose ps
+
+      - name: Wait for the server to finish booting
+        working-directory: mc
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 90); do
+            docker compose logs mc > /tmp/mc-logs.txt 2>&1 || true
+            if grep -q 'Done (' /tmp/mc-logs.txt; then
+              echo "Server is ready after $((i * 10)) seconds."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Server did not become ready within 15 minutes."
+          tail -n 100 /tmp/mc-logs.txt
+          exit 1
+
+      - name: Keep the server alive
+        working-directory: mc
+        run: |
+          set -euo pipefail
+          while true; do
+            sleep 60
+            STATUS=$(docker inspect -f '{{.State.Status}}' mc 2>/dev/null || echo missing)
+            if [ "${STATUS}" = "exited" ] || [ "${STATUS}" = "missing" ]; then
+              echo "::warning::Server container stopped - restarting."
+              docker compose up -d
+            fi
+          done
