@@ -1,0 +1,166 @@
+# ===================================================================
+#  Minecraft server on a GitHub-hosted runner (ubuntu-latest)
+#
+#  - Free & unlimited on PUBLIC repositories.
+#  - Private repositories: 2000 minutes/month included.
+#  - Max job time on GitHub-hosted runners: 6 hours (we use 350 min).
+#  - IMPORTANT: GitHub-hosted runners have NO inbound connectivity, so
+#    players connect through the playit.gg tunnel defined in compose.yaml.
+#
+#  The world data is cached between runs so the map survives restarts.
+# ===================================================================
+name: Minecraft Server (GitHub Hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mc_version:
+        description: "Minecraft version (LATEST, 26.3, 1.21.11 ...)"
+        required: false
+        default: "LATEST"
+      memory:
+        description: "RAM for the server (e.g. 4G)"
+        required: false
+        default: "4G"
+      run_hours:
+        description: "Hours to stay online (max 5, to leave room for saving)"
+        required: false
+        default: "4"
+  schedule:
+    # Every day at 18:00 UTC - keeps the tunnel fresh and the world evolving
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  minecraft:
+    name: Run Paper server
+    timeout-minutes: 350
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create .env from secrets
+        env:
+          PLAYIT_SECRET_KEY: ${{ secrets.PLAYIT_SECRET_KEY }}
+          MC_VERSION: ${{ inputs.mc_version || 'LATEST' }}
+          MC_MEMORY: ${{ inputs.memory || '4G' }}
+          MC_RUN_HOURS: ${{ inputs.run_hours || '4' }}
+          MC_RCON_PASSWORD: ${{ secrets.MC_RCON_PASSWORD || 'change-me-please' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PLAYIT_SECRET_KEY}" ]; then
+            echo "::error::Repository secret PLAYIT_SECRET_KEY is missing. See README step 5."
+            exit 1
+          fi
+          {
+            echo "MC_VERSION=${MC_VERSION}"
+            echo "MC_MEMORY=${MC_MEMORY}"
+            echo "MC_RUN_HOURS=${MC_RUN_HOURS}"
+            echo "MC_RCON_PASSWORD=${MC_RCON_PASSWORD}"
+            echo "MC_DATA_DIR=./data"
+            echo "PLAYIT_SECRET_KEY=${PLAYIT_SECRET_KEY}"
+          } > .env
+          echo "Secrets loaded."
+
+      - name: Restore cached world data
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: mc-world-${{ github.run_number }}
+          restore-keys: |
+            mc-world-
+
+      - name: Apply server.properties (only on a fresh world)
+        run: |
+          set -euo pipefail
+          mkdir -p data
+          if [ ! -f data/server.properties ]; then
+            cp server.properties data/server.properties
+            echo "server.properties applied (first run)."
+          else
+            echo "server.properties already exists - keeping your in-game changes."
+          fi
+
+      - name: Start Minecraft server and playit tunnel
+        run: |
+          set -euo pipefail
+          docker compose --profile tunnel up -d
+          docker compose ps
+
+      - name: Wait for the server to finish booting
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 90); do
+            # Write logs to a file first: piping straight into "grep -q"
+            # can fail under "set -o pipefail" because grep exits early and
+            # the writer gets SIGPIPE.
+            docker compose logs mc > /tmp/mc-logs.txt 2>&1 || true
+            if grep -q 'Done (' /tmp/mc-logs.txt; then
+              echo "Server is ready after $((i * 10)) seconds."
+              exit 0
+            fi
+            STATUS=$(docker inspect -f '{{.State.Status}}' mc 2>/dev/null || echo missing)
+            if [ "${STATUS}" = "exited" ] || [ "${STATUS}" = "missing" ]; then
+              echo "::error::The server container exited unexpectedly."
+              tail -n 100 /tmp/mc-logs.txt
+              exit 1
+            fi
+            sleep 10
+          done
+          echo "::error::Server did not become ready within 15 minutes."
+          tail -n 100 /tmp/mc-logs.txt
+          exit 1
+
+      - name: Show the public playit.gg address
+        run: |
+          set -euo pipefail
+          docker compose logs mc-tunnel > /tmp/tunnel-logs.txt 2>&1 || true
+          echo "=================================================="
+          echo " Public address to give your players:"
+          grep -iE '\.joinmc\.link|\.ply\.gg' /tmp/tunnel-logs.txt | tail -5 || true
+          echo "=================================================="
+          echo "If nothing is shown, open the playit.gg dashboard and"
+          echo "copy the tunnel address from Tunnels -> your tunnel."
+
+      - name: Keep the server running
+        run: |
+          set -euo pipefail
+          HOURS=$(grep '^MC_RUN_HOURS=' .env | cut -d= -f2)
+          END=$(( $(date +%s) + HOURS * 3600 ))
+          echo "Server stays online for ${HOURS} hour(s)."
+          while [ "$(date +%s)" -lt "${END}" ]; do
+            sleep 60
+            STATUS=$(docker inspect -f '{{.State.Status}}' mc 2>/dev/null || echo missing)
+            if [ "${STATUS}" = "exited" ] || [ "${STATUS}" = "missing" ]; then
+              echo "::error::The server container stopped - last log lines:"
+              docker compose logs --tail 200 mc || true
+              exit 1
+            fi
+          done
+          echo "Time is up - shutting the server down gracefully."
+
+      - name: Stop the server gracefully (saves the world)
+        if: always()
+        run: |
+          docker compose stop -t 120 mc || true
+          docker compose logs --tail 40 mc || true
+
+      - name: Save world data to the cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: mc-world-${{ github.run_number }}
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minecraft-logs
+          path: data/logs/*.log
+          retention-days: 7
+          if-no-files-found: ignore
