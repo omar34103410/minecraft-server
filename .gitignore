@@ -1,0 +1,12 @@
+# Server data (world, plugins, logs) - never commit this
+data/
+
+# Local secrets
+.env
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
