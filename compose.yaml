@@ -1,0 +1,63 @@
+services:
+  # ---------------------------------------------------------------
+  #  Minecraft server (PaperMC) - the actual game server
+  # ---------------------------------------------------------------
+  mc:
+    image: itzg/minecraft-server:latest
+    container_name: mc
+    restart: unless-stopped
+    tty: true
+    stdin_open: true
+    stop_grace_period: 120s
+    ports:
+      - "25565:25565"
+    volumes:
+      # MC_DATA_DIR lets the self-hosted runner keep the world OUTSIDE the
+      # checkout folder (actions/checkout wipes untracked files otherwise).
+      - "${MC_DATA_DIR:-./data}:/data"
+      # Plugin jars committed to the repo are synced into /data/plugins
+      # on every start. Add .jar files here, then re-run the workflow.
+      - "./plugins:/plugins"
+    environment:
+      EULA: "TRUE"
+      TYPE: "PAPER"
+      VERSION: "${MC_VERSION:-LATEST}"
+      MEMORY: "${MC_MEMORY:-4G}"
+      INIT_MEMORY: "${MC_MEMORY:-4G}"
+      DIFFICULTY: "${MC_DIFFICULTY:-normal}"
+      MOTD: "${MC_MOTD:-Blaze HQ Minecraft Server}"
+      MAX_PLAYERS: "${MC_MAX_PLAYERS:-20}"
+      VIEW_DISTANCE: "${MC_VIEW_DISTANCE:-10}"
+      SIMULATION_DISTANCE: "${MC_SIMULATION_DISTANCE:-10}"
+      ONLINE_MODE: "TRUE"
+      ENABLE_WHITELIST: "${MC_ENABLE_WHITELIST:-FALSE}"
+      WHITELIST: "${MC_WHITELIST:-}"
+      ENABLE_RCON: "TRUE"
+      RCON_PASSWORD: "${MC_RCON_PASSWORD:-change-me-please}"
+      USE_AIKAR_FLAGS: "TRUE"
+      USE_MEOWICE_FLAGS: "TRUE"
+      # Restart the container if the server process dies
+      ENABLE_AUTOSTOP: "FALSE"
+      TZ: "${MC_TIMEZONE:-UTC}"
+
+  # ---------------------------------------------------------------
+  #  playit.gg tunnel - gives the server a PUBLIC address
+  #  Only started when the "tunnel" profile is enabled:
+  #      docker compose --profile tunnel up -d
+  #  (GitHub-hosted runners cannot receive inbound traffic,
+  #   so the tunnel is mandatory there.)
+  # ---------------------------------------------------------------
+  playit:
+    image: ghcr.io/playit-cloud/playit-agent:latest
+    container_name: mc-tunnel
+    profiles: ["tunnel"]
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      # Keeps the agent identity + tunnel binding between restarts
+      - playit-data:/var/lib/playit
+    environment:
+      SECRET_KEY: "${PLAYIT_SECRET_KEY:?PLAYIT_SECRET_KEY is required - add it to .env}"
+
+volumes:
+  playit-data:
